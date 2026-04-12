@@ -1,728 +1,334 @@
-"""MCP Server for NetMHCIIpan-4.3
+"""NetMHCIIpan-4.3 MCP Server — DTU Web API Backend
 
-Provides both synchronous and asynchronous (submit) APIs for NetMHCIIpan tools.
+Predicts MHC Class II peptide binding via DTU Health Tech online service.
+No local binary needed — works on any platform (macOS/Linux/Windows).
+
+Tools:
+  - predict_peptide_binding: Predict MHC-II binding for specific peptides
+  - predict_protein_epitopes: Scan protein FASTA for CD4+ T-cell epitopes
+  - get_server_info: Server config and supported alleles
 """
 
 from fastmcp import FastMCP
-from pathlib import Path
-from typing import Optional, List
-import sys
+from typing import Optional
+import re
+import tempfile
+import time
 
-# Setup paths
-SCRIPT_DIR = Path(__file__).parent.resolve()
-MCP_ROOT = SCRIPT_DIR.parent
-SCRIPTS_DIR = MCP_ROOT / "scripts"
-sys.path.insert(0, str(SCRIPT_DIR))
-sys.path.insert(0, str(SCRIPTS_DIR))
-
-from jobs.manager import job_manager
+import requests
 from loguru import logger
 
-# Create MCP server
-mcp = FastMCP("netMHCIIpan-4.3")
+DTU_WEBFACE = "https://services.healthtech.dtu.dk/cgi-bin/webface2.fcgi"
+DTU_POLL = "https://services.healthtech.dtu.dk/cgi-bin/webface2.cgi"
+
+mcp = FastMCP("NetMHCIIpan-4.3")
+
 
 # ==============================================================================
-# Job Management Tools (for async operations)
+# DTU Web API Core
 # ==============================================================================
 
-@mcp.tool()
-def get_job_status(job_id: str) -> dict:
+def _submit_and_poll(
+    peptides: Optional[str] = None,
+    fasta_str: Optional[str] = None,
+    allele: str = "DRB1_0101",
+    max_wait: int = 180,
+) -> str:
+    """Submit prediction to DTU NetMHCIIpan and poll for results."""
+    files = {}
+    data = {
+        "configfile": "/var/www/html/services/NetMHCIIpan-4.3/webface.cf",
+        "allele": allele,
+    }
+
+    if fasta_str:
+        data["inp"] = "0"
+        data["SEQPASTE"] = ""
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".fasta", delete=False)
+        tmp.write(fasta_str)
+        tmp.close()
+        files["SEQSUB"] = ("input.fasta", open(tmp.name, "rb"), "text/plain")
+    elif peptides:
+        data["inp"] = "1"
+        data["SEQPASTE"] = ""
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".pep", delete=False)
+        tmp.write(peptides)
+        tmp.close()
+        files["PEPSUB"] = ("input.pep", open(tmp.name, "rb"), "text/plain")
+
+    resp = requests.post(DTU_WEBFACE, data=data, files=files, allow_redirects=False, timeout=60)
+
+    for f in files.values():
+        f[1].close()
+
+    if resp.status_code not in (301, 302):
+        return resp.text
+
+    redirect_url = resp.headers.get("Location", "")
+    if not redirect_url:
+        return resp.text
+
+    if redirect_url.startswith("/"):
+        redirect_url = f"https://services.healthtech.dtu.dk{redirect_url}"
+
+    jobid_match = re.search(r"jobid=([A-F0-9]+)", redirect_url)
+    if not jobid_match:
+        return f"Error: Could not extract jobid from: {redirect_url}"
+
+    jobid = jobid_match.group(1)
+    logger.info(f"DTU job submitted: {jobid}")
+
+    poll_url = f"{DTU_POLL}?jobid={jobid}&wait=20"
+    elapsed = 0
+    poll_interval = 5
+
+    while elapsed < max_wait:
+        time.sleep(poll_interval)
+        elapsed += poll_interval
+
+        resp = requests.get(poll_url, timeout=60)
+        html = resp.text
+
+        if "-----" in html and ("Rank" in html or "Score" in html or "IC50" in html):
+            return html
+        if "Error" in html and "<pre>" in html:
+            return html
+        if "queued" in html.lower() or "running" in html.lower():
+            logger.info(f"DTU job {jobid}: still running ({elapsed}s)...")
+            continue
+        if "<pre>" in html:
+            return html
+
+    return f"Error: Job {jobid} timed out after {max_wait}s"
+
+
+def _parse_html_results(html: str) -> list:
+    """Parse NetMHCIIpan results from DTU HTML response.
+
+    NetMHCIIpan-4.3 output columns (after '---' separator):
+    Pos  MHC  Peptide  Of  Core  Core_Rel  Inverted  Identity  Score_EL  %Rank_EL  Exp_Bind  [BindLevel]
+    Index: 0    1       2   3     4         5         6         7         8          9          10          11
     """
-    Get the status of a submitted job.
+    predictions = []
+    in_data = False
 
-    Args:
-        job_id: The job ID returned from a submit_* function
+    for line in html.split("\n"):
+        clean = re.sub(r"<[^>]+>", "", line).strip()
+        if not clean:
+            continue
 
-    Returns:
-        Dictionary with job status, timestamps, and any errors
-    """
-    return job_manager.get_job_status(job_id)
+        if clean.startswith("---"):
+            in_data = True
+            continue
 
-@mcp.tool()
-def get_job_result(job_id: str) -> dict:
-    """
-    Get the results of a completed job.
+        if in_data and clean:
+            parts = clean.split()
+            # Need at least 10 parts: Pos MHC Peptide Of Core Core_Rel Inverted Identity Score_EL Rank_EL
+            if len(parts) >= 10:
+                try:
+                    pos = int(parts[0])
+                except (ValueError, IndexError):
+                    in_data = False
+                    continue
 
-    Args:
-        job_id: The job ID of a completed job
+                try:
+                    exp_bind = parts[10] if len(parts) > 10 else "NA"
+                    pred = {
+                        "pos": pos,
+                        "allele": parts[1],
+                        "peptide": parts[2],
+                        "of": parts[3],
+                        "core": parts[4],
+                        "core_rel": float(parts[5]),
+                        "identity": parts[7],
+                        "score_el": float(parts[8]),
+                        "rank_el": float(parts[9]),
+                        "exp_bind": None if exp_bind == "NA" else float(exp_bind),
+                    }
 
-    Returns:
-        Dictionary with the job results or error if not completed
-    """
-    return job_manager.get_job_result(job_id)
+                    if len(parts) >= 12 and parts[11] in ("SB", "WB"):
+                        pred["bind_level"] = parts[11]
 
-@mcp.tool()
-def get_job_log(job_id: str, tail: int = 50) -> dict:
-    """
-    Get log output from a running or completed job.
+                    predictions.append(pred)
+                except (ValueError, IndexError):
+                    continue
 
-    Args:
-        job_id: The job ID to get logs for
-        tail: Number of lines from end (default: 50, use 0 for all)
+    return predictions
 
-    Returns:
-        Dictionary with log lines and total line count
-    """
-    return job_manager.get_job_log(job_id, tail)
-
-@mcp.tool()
-def cancel_job(job_id: str) -> dict:
-    """
-    Cancel a running job.
-
-    Args:
-        job_id: The job ID to cancel
-
-    Returns:
-        Success or error message
-    """
-    return job_manager.cancel_job(job_id)
-
-@mcp.tool()
-def list_jobs(status: Optional[str] = None) -> dict:
-    """
-    List all submitted jobs.
-
-    Args:
-        status: Filter by status (pending, running, completed, failed, cancelled)
-
-    Returns:
-        List of jobs with their status
-    """
-    return job_manager.list_jobs(status)
 
 # ==============================================================================
-# Synchronous Tools (for fast operations)
+# MCP Tools
 # ==============================================================================
 
 @mcp.tool()
 def predict_peptide_binding(
-    input_file: Optional[str] = None,
-    peptides: Optional[str] = None,
+    peptides: str,
     allele: str = "DRB1_0101",
-    output_file: Optional[str] = None,
-    summary: bool = False
+    rank_threshold: float = 10.0,
 ) -> dict:
-    """
-    Predict MHC II binding for peptides using NetMHCIIpan (synchronous).
+    """Predict MHC Class II binding for specific peptide sequences.
 
-    Use this for quick peptide binding predictions that complete in under 1 second.
+    Calls DTU NetMHCIIpan-4.3 web service. Predicts CD4+ T-cell epitopes.
+    Results typically arrive in 10-60 seconds.
 
     Args:
-        input_file: Path to file with peptides (one per line)
-        peptides: Comma-separated peptides (alternative to input_file)
-        allele: MHC II allele (e.g., DRB1_0101)
-        output_file: Optional path to save results
-        summary: Include summary statistics in output
+        peptides: Comma-separated peptide sequences (15-mers recommended for MHC-II).
+                  Example: "AAAGAEAGKATTQKA,PKYVKQNTLKLAT"
+        allele: MHC-II allele, comma-separated for multiple.
+                HLA-DR: "DRB1_0101", "DRB1_0301", "DRB1_0401", "DRB1_0701", "DRB1_1501"
+                HLA-DQ: "DQA10102-DQB10602"
+                HLA-DP: "DPA10103-DPB10101"
+                Mouse:  "H-2-IAb", "H-2-IAd"
+                Default: "DRB1_0101" (most common Caucasian HLA-DR allele)
+        rank_threshold: Report peptides with %Rank_EL below this value.
+                        <=2% = strong binder (SB), <=10% = weak binder (WB)
 
     Returns:
-        Dictionary with predictions, strong/weak binders, and optional summary
+        Dict with summary per allele, filtered predictions sorted by rank, and counts.
     """
-    from peptide_prediction import run_peptide_prediction
+    pep_input = "\n".join(p.strip() for p in peptides.replace(",", "\n").split("\n") if p.strip())
 
     try:
-        # Convert comma-separated peptides to list if provided
-        peptide_list = None
-        if peptides:
-            peptide_list = [p.strip() for p in peptides.split(',')]
-
-        result = run_peptide_prediction(
-            input_file=input_file,
-            peptides=peptide_list,
-            allele=allele,
-            output_file=output_file,
-            summary=summary
-        )
-        return {"status": "success", **result}
-    except FileNotFoundError as e:
-        return {"status": "error", "error": f"File not found: {e}"}
-    except ValueError as e:
-        return {"status": "error", "error": f"Invalid input: {e}"}
-    except Exception as e:
-        logger.error(f"Peptide prediction failed: {e}")
-        return {"status": "error", "error": str(e)}
-
-@mcp.tool()
-def analyze_protein_sequence(
-    input_file: Optional[str] = None,
-    protein_sequence: Optional[str] = None,
-    allele: str = "DRB1_0101",
-    context: bool = False,
-    terminal_anchor: bool = False,
-    sorted_output: bool = False,
-    output_file: Optional[str] = None,
-    summary: bool = False
-) -> dict:
-    """
-    Analyze protein sequences for MHC II binding regions (synchronous).
-
-    Use this for protein sequence analysis that completes in 1-2 seconds.
-
-    Args:
-        input_file: Path to FASTA file with protein sequences
-        protein_sequence: Single protein sequence (alternative to input_file)
-        allele: MHC II allele for prediction
-        context: Enable context-aware prediction
-        terminal_anchor: Consider terminal anchors
-        sorted_output: Sort results by binding affinity
-        output_file: Optional path to save results
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with all binding predictions, strong/weak binders, and metadata
-    """
-    from protein_analysis import run_protein_analysis
-
-    try:
-        result = run_protein_analysis(
-            input_file=input_file,
-            protein_sequence=protein_sequence,
-            allele=allele,
-            context=context,
-            terminal_anchor=terminal_anchor,
-            sorted_output=sorted_output,
-            output_file=output_file,
-            summary=summary
-        )
-        return {"status": "success", **result}
-    except FileNotFoundError as e:
-        return {"status": "error", "error": f"File not found: {e}"}
-    except ValueError as e:
-        return {"status": "error", "error": f"Invalid input: {e}"}
-    except Exception as e:
-        logger.error(f"Protein analysis failed: {e}")
-        return {"status": "error", "error": str(e)}
-
-@mcp.tool()
-def predict_custom_mhc_binding(
-    input_file: Optional[str] = None,
-    peptides: Optional[str] = None,
-    alpha_seq: Optional[str] = None,
-    beta_seq: Optional[str] = None,
-    output_file: Optional[str] = None,
-    summary: bool = False
-) -> dict:
-    """
-    Predict binding using custom MHC II sequences (synchronous).
-
-    Use this for custom allele predictions that complete in about 1 second.
-
-    Args:
-        input_file: Path to file with peptides
-        peptides: Comma-separated peptides (alternative to input_file)
-        alpha_seq: Path to FASTA file with alpha chain sequence
-        beta_seq: Path to FASTA file with beta chain sequence
-        output_file: Optional path to save results
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with custom MHC predictions and binding classifications
-    """
-    from custom_allele_prediction import run_custom_allele_prediction
-
-    try:
-        # Convert comma-separated peptides to list if provided
-        peptide_list = None
-        if peptides:
-            peptide_list = [p.strip() for p in peptides.split(',')]
-
-        result = run_custom_allele_prediction(
-            input_file=input_file,
-            peptides=peptide_list,
-            alpha_seq=alpha_seq,
-            beta_seq=beta_seq,
-            output_file=output_file,
-            summary=summary
-        )
-        return {"status": "success", **result}
-    except FileNotFoundError as e:
-        return {"status": "error", "error": f"File not found: {e}"}
-    except ValueError as e:
-        return {"status": "error", "error": f"Invalid input: {e}"}
-    except Exception as e:
-        logger.error(f"Custom MHC prediction failed: {e}")
-        return {"status": "error", "error": str(e)}
-
-@mcp.tool()
-def predict_binding_affinity(
-    input_file: str,
-    alleles: str,
-    output_file: Optional[str] = None,
-    excel: bool = False,
-    summary: bool = False
-) -> dict:
-    """
-    Predict binding affinity across multiple MHC II alleles (synchronous).
-
-    Use this for batch multi-allele analysis that completes in 3-5 seconds.
-
-    Args:
-        input_file: Path to file with peptides
-        alleles: Comma-separated MHC II alleles (e.g., "DRB1_0101,DRB1_1501")
-        output_file: Path to save results (CSV or XLSX)
-        excel: Save as Excel format (requires pandas)
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with results for each allele and combined statistics
-    """
-    from batch_multi_allele import run_batch_multi_allele
-
-    try:
-        # Convert comma-separated alleles to list
-        allele_list = [a.strip() for a in alleles.split(',')]
-
-        result = run_batch_multi_allele(
-            input_file=input_file,
-            alleles=allele_list,
-            output_file=output_file,
-            excel=excel,
-            summary=summary
-        )
-        return {"status": "success", **result}
-    except FileNotFoundError as e:
-        return {"status": "error", "error": f"File not found: {e}"}
-    except ValueError as e:
-        return {"status": "error", "error": f"Invalid input: {e}"}
-    except Exception as e:
-        logger.error(f"Batch multi-allele prediction failed: {e}")
-        return {"status": "error", "error": str(e)}
-
-# ==============================================================================
-# Submit Tools (for long-running or batch operations)
-# ==============================================================================
-
-@mcp.tool()
-def submit_peptide_prediction(
-    input_file: Optional[str] = None,
-    peptides: Optional[str] = None,
-    allele: str = "DRB1_0101",
-    output_dir: Optional[str] = None,
-    job_name: Optional[str] = None,
-    summary: bool = False
-) -> dict:
-    """
-    Submit peptide binding prediction for background processing.
-
-    Use this when you prefer async workflow or are processing many peptides.
-
-    Args:
-        input_file: Path to file with peptides
-        peptides: Comma-separated peptides
-        allele: MHC II allele
-        output_dir: Directory to save outputs
-        job_name: Optional name for tracking
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with job_id. Use:
-        - get_job_status(job_id) to check progress
-        - get_job_result(job_id) to get results
-        - get_job_log(job_id) to see logs
-    """
-    script_path = str(SCRIPTS_DIR / "peptide_prediction.py")
-
-    args = {
-        "allele": allele,
-        "summary": summary
-    }
-
-    if input_file:
-        args["input"] = input_file
-    elif peptides:
-        args["peptides"] = peptides
-
-    if output_dir:
-        output_file = Path(output_dir) / f"peptide_pred_{job_name or 'output'}.txt"
-        args["output"] = str(output_file)
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "peptide_prediction"
-    )
-
-@mcp.tool()
-def submit_protein_analysis(
-    input_file: Optional[str] = None,
-    protein_sequence: Optional[str] = None,
-    allele: str = "DRB1_0101",
-    context: bool = False,
-    terminal_anchor: bool = False,
-    sorted_output: bool = False,
-    output_dir: Optional[str] = None,
-    job_name: Optional[str] = None,
-    summary: bool = False
-) -> dict:
-    """
-    Submit protein sequence analysis for background processing.
-
-    Use this for async workflow or when analyzing large proteins.
-
-    Args:
-        input_file: Path to FASTA file with protein sequences
-        protein_sequence: Single protein sequence
-        allele: MHC II allele for prediction
-        context: Enable context-aware prediction
-        terminal_anchor: Consider terminal anchors
-        sorted_output: Sort results by binding affinity
-        output_dir: Directory to save outputs
-        job_name: Optional name for tracking
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with job_id for tracking the analysis
-    """
-    script_path = str(SCRIPTS_DIR / "protein_analysis.py")
-
-    args = {
-        "allele": allele,
-        "context": context,
-        "terminal_anchor": terminal_anchor,
-        "sorted": sorted_output,
-        "summary": summary
-    }
-
-    if input_file:
-        args["input"] = input_file
-    elif protein_sequence:
-        args["protein_sequence"] = protein_sequence
-
-    if output_dir:
-        output_file = Path(output_dir) / f"protein_analysis_{job_name or 'output'}.txt"
-        args["output"] = str(output_file)
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "protein_analysis"
-    )
-
-@mcp.tool()
-def submit_custom_mhc_prediction(
-    input_file: Optional[str] = None,
-    peptides: Optional[str] = None,
-    alpha_seq: Optional[str] = None,
-    beta_seq: Optional[str] = None,
-    output_dir: Optional[str] = None,
-    job_name: Optional[str] = None,
-    summary: bool = False
-) -> dict:
-    """
-    Submit custom MHC prediction for background processing.
-
-    Use this for async workflow when using custom MHC sequences.
-
-    Args:
-        input_file: Path to file with peptides
-        peptides: Comma-separated peptides
-        alpha_seq: Path to FASTA file with alpha chain sequence
-        beta_seq: Path to FASTA file with beta chain sequence
-        output_dir: Directory to save outputs
-        job_name: Optional name for tracking
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with job_id for tracking the custom prediction
-    """
-    script_path = str(SCRIPTS_DIR / "custom_allele_prediction.py")
-
-    args = {
-        "summary": summary
-    }
-
-    if input_file:
-        args["input"] = input_file
-    elif peptides:
-        args["peptides"] = peptides
-
-    if alpha_seq:
-        args["alpha_seq"] = alpha_seq
-    if beta_seq:
-        args["beta_seq"] = beta_seq
-
-    if output_dir:
-        output_file = Path(output_dir) / f"custom_mhc_{job_name or 'output'}.txt"
-        args["output"] = str(output_file)
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or "custom_mhc_prediction"
-    )
-
-@mcp.tool()
-def submit_batch_multi_allele_screening(
-    input_file: str,
-    alleles: str,
-    output_dir: Optional[str] = None,
-    excel: bool = False,
-    job_name: Optional[str] = None,
-    summary: bool = False
-) -> dict:
-    """
-    Submit batch multi-allele screening for background processing.
-
-    Use this for large-scale screening across multiple alleles or when you
-    prefer async workflow.
-
-    Args:
-        input_file: Path to file with peptides
-        alleles: Comma-separated MHC II alleles
-        output_dir: Directory to save outputs
-        excel: Save as Excel format (requires pandas)
-        job_name: Optional name for tracking
-        summary: Include summary statistics
-
-    Returns:
-        Dictionary with job_id for tracking the batch screening
-    """
-    script_path = str(SCRIPTS_DIR / "batch_multi_allele.py")
-
-    args = {
-        "input": input_file,
-        "alleles": alleles,
-        "excel": excel,
-        "summary": summary
-    }
-
-    if output_dir:
-        ext = "xlsx" if excel else "csv"
-        output_file = Path(output_dir) / f"batch_multi_allele_{job_name or 'output'}.{ext}"
-        args["output"] = str(output_file)
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or f"batch_screening_{len(alleles.split(','))}_alleles"
-    )
-
-# ==============================================================================
-# Large-Scale Batch Processing Tools
-# ==============================================================================
-
-@mcp.tool()
-def submit_large_peptide_screening(
-    input_files: List[str],
-    allele: str = "DRB1_0101",
-    output_dir: Optional[str] = None,
-    job_name: Optional[str] = None
-) -> dict:
-    """
-    Submit large-scale peptide screening across multiple input files.
-
-    Processes multiple peptide files against a single allele in parallel.
-    Suitable for high-throughput screening workflows.
-
-    Args:
-        input_files: List of paths to peptide files
-        allele: MHC II allele for prediction
-        output_dir: Directory to save all outputs
-        job_name: Optional name for the batch job
-
-    Returns:
-        Dictionary with job_id for tracking the large screening job
-    """
-    # For now, we'll process files sequentially
-    # In a production system, this could be parallelized
-    script_path = str(SCRIPTS_DIR / "peptide_prediction.py")
-
-    # Convert list to comma-separated string for the script
-    inputs_str = ",".join(input_files)
-
-    args = {
-        "input": inputs_str,  # Modified script would need to handle multiple files
-        "allele": allele,
-        "summary": True
-    }
-
-    if output_dir:
-        args["output_dir"] = output_dir
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or f"large_screening_{len(input_files)}_files"
-    )
-
-@mcp.tool()
-def submit_multi_allele_screening(
-    input_file: str,
-    alleles: List[str],
-    output_dir: Optional[str] = None,
-    job_name: Optional[str] = None
-) -> dict:
-    """
-    Submit comprehensive multi-allele screening.
-
-    Processes a single peptide file against many alleles. Suitable for
-    comprehensive epitope mapping across HLA diversity.
-
-    Args:
-        input_file: Path to peptide file
-        alleles: List of MHC II alleles to test
-        output_dir: Directory to save results
-        job_name: Optional name for tracking
-
-    Returns:
-        Dictionary with job_id for tracking the multi-allele screening
-    """
-    script_path = str(SCRIPTS_DIR / "batch_multi_allele.py")
-
-    # Convert list to comma-separated string
-    alleles_str = ",".join(alleles)
-
-    args = {
-        "input": input_file,
-        "alleles": alleles_str,
-        "summary": True,
-        "excel": True  # Use Excel for better multi-allele visualization
-    }
-
-    if output_dir:
-        output_file = Path(output_dir) / f"multi_allele_screening_{job_name or 'output'}.xlsx"
-        args["output"] = str(output_file)
-
-    return job_manager.submit_job(
-        script_path=script_path,
-        args=args,
-        job_name=job_name or f"screening_{len(alleles)}_alleles"
-    )
-
-# ==============================================================================
-# Utility Tools
-# ==============================================================================
-
-@mcp.tool()
-def export_predictions_to_excel(job_id: str, output_file: str) -> dict:
-    """
-    Export completed job results to Excel format.
-
-    Takes the text output from a completed job and converts it to Excel
-    format for better analysis and visualization.
-
-    Args:
-        job_id: ID of a completed job
-        output_file: Path to save Excel file
-
-    Returns:
-        Success message or error if conversion fails
-    """
-    try:
-        # Get the job result
-        result = job_manager.get_job_result(job_id)
-
-        if result["status"] != "success":
-            return result
-
-        # For this demo, we'll just save the text output
-        # In production, you'd parse and convert to proper Excel format
-        with open(output_file, 'w') as f:
-            f.write(str(result["result"]))
-
+        html = _submit_and_poll(peptides=pep_input, allele=allele)
+    except requests.RequestException as e:
+        return {"status": "error", "error": f"DTU request failed: {e}"}
+
+    if html.startswith("Error:"):
+        return {"status": "error", "error": html}
+
+    all_preds = _parse_html_results(html)
+    if not all_preds:
         return {
-            "status": "success",
-            "message": f"Results exported to {output_file}",
-            "output_file": output_file
+            "status": "error",
+            "error": "No predictions returned. Check allele format (e.g. DRB1_0101) and peptide sequences.",
+            "raw_preview": html[:500] if html else "",
         }
 
-    except Exception as e:
-        logger.error(f"Excel export failed: {e}")
-        return {"status": "error", "error": str(e)}
+    return _build_result(all_preds, rank_threshold)
+
 
 @mcp.tool()
-def analyze_netmhcpan_output(output_file: str) -> dict:
-    """
-    Analyze NetMHCIIpan output file and generate summary statistics.
+def predict_protein_epitopes(
+    fasta: str,
+    allele: str = "DRB1_0101",
+    rank_threshold: float = 10.0,
+) -> dict:
+    """Scan protein sequence(s) for MHC Class II epitopes (CD4+ T-cell epitopes).
 
-    Parses a NetMHCIIpan output file and provides detailed analysis including
-    binding strength distributions, allele performance, and statistical summaries.
+    Digests input protein into overlapping 15-mer peptides and predicts MHC-II binding.
+    Use for immunogenicity screening of therapeutic antibodies or other biologics.
+
+    Immunogenicity note: MHC-II (CD4+) epitopes drive anti-drug antibody (ADA) formation.
+    Complement with netMHCpan_mcp (MHC-I / CD8+) for a complete immunogenicity profile.
 
     Args:
-        output_file: Path to NetMHCIIpan output file
+        fasta: FASTA format string with protein sequence(s).
+               Example: ">VH_chain\\nEVQLVESGGGLVQPGGSLRLSCAAS..."
+               For file input, read the file first and pass contents here.
+        allele: MHC-II allele(s), comma-separated.
+                Common 5-allele DRB1 panel: "DRB1_0101,DRB1_0301,DRB1_0401,DRB1_0701,DRB1_1501"
+                Default: "DRB1_0101"
+        rank_threshold: Report peptides with %Rank_EL below this value (default 10.0).
 
     Returns:
-        Dictionary with detailed analysis and statistics
+        Dict with summary per allele, filtered predictions sorted by rank, and counts.
     """
     try:
-        if not Path(output_file).exists():
-            return {"status": "error", "error": f"Output file not found: {output_file}"}
+        html = _submit_and_poll(fasta_str=fasta, allele=allele)
+    except requests.RequestException as e:
+        return {"status": "error", "error": f"DTU request failed: {e}"}
 
-        # Use the parser from the shared library
-        sys.path.insert(0, str(SCRIPTS_DIR / "lib"))
-        from parsers import parse_netmhciipan_output, format_summary_report
+    if html.startswith("Error:"):
+        return {"status": "error", "error": html}
 
-        with open(output_file) as f:
-            raw_output = f.read()
-
-        parsed_data = parse_netmhciipan_output(raw_output)
-        summary = format_summary_report(parsed_data)
-
+    all_preds = _parse_html_results(html)
+    if not all_preds:
         return {
-            "status": "success",
-            "analysis": {
-                "total_predictions": len(parsed_data["all_predictions"]),
-                "strong_binders": len(parsed_data["strong_binders"]),
-                "weak_binders": len(parsed_data["weak_binders"]),
-                "summary_report": summary,
-                "detailed_predictions": parsed_data["all_predictions"][:10]  # First 10 for preview
-            }
+            "status": "error",
+            "error": "No predictions returned. Check FASTA format and allele.",
+            "raw_preview": html[:500] if html else "",
         }
 
-    except Exception as e:
-        logger.error(f"Output analysis failed: {e}")
-        return {"status": "error", "error": str(e)}
+    return _build_result(all_preds, rank_threshold)
+
 
 @mcp.tool()
 def get_server_info() -> dict:
-    """
-    Get information about the NetMHCIIpan MCP server.
-
-    Returns:
-        Dictionary with server information, available tools, and system status
-    """
+    """Get NetMHCIIpan MCP server info, supported alleles, and usage examples."""
     return {
         "status": "success",
-        "server_info": {
-            "name": "NetMHCIIpan-4.3 MCP Server",
-            "version": "1.0.0",
-            "description": "MCP server for NetMHCIIpan MHC II binding prediction",
-            "tools": {
-                "synchronous": [
-                    "predict_peptide_binding",
-                    "analyze_protein_sequence",
-                    "predict_custom_mhc_binding",
-                    "predict_binding_affinity"
-                ],
-                "submit_api": [
-                    "submit_peptide_prediction",
-                    "submit_protein_analysis",
-                    "submit_custom_mhc_prediction",
-                    "submit_batch_multi_allele_screening",
-                    "submit_large_peptide_screening",
-                    "submit_multi_allele_screening"
-                ],
-                "job_management": [
-                    "get_job_status",
-                    "get_job_result",
-                    "get_job_log",
-                    "cancel_job",
-                    "list_jobs"
-                ],
-                "utilities": [
-                    "export_predictions_to_excel",
-                    "analyze_netmhcpan_output",
-                    "get_server_info"
-                ]
-            },
-            "scripts_directory": str(SCRIPTS_DIR),
-            "jobs_directory": str(job_manager.jobs_dir)
-        }
+        "server_name": "NetMHCIIpan-4.3 MCP Server (DTU Web API)",
+        "version": "2.0.0",
+        "backend": "DTU Health Tech online service (no local binary required)",
+        "netmhciipan_version": "4.3",
+        "molecule_type": "MHC Class II (CD4+ T-cell epitopes)",
+        "complementary_tool": "netMHCpan_mcp — MHC Class I (CD8+ T-cell epitopes)",
+        "default_allele": "DRB1_0101",
+        "common_hla_dr_alleles": [
+            "DRB1_0101", "DRB1_0301", "DRB1_0401", "DRB1_0404",
+            "DRB1_0701", "DRB1_0801", "DRB1_1101", "DRB1_1301", "DRB1_1501",
+        ],
+        "common_hla_dq_alleles": [
+            "DQA10102-DQB10602", "DQA10301-DQB10302",
+            "DQA10501-DQB10201", "DQA10501-DQB10301",
+        ],
+        "common_hla_dp_alleles": [
+            "DPA10103-DPB10101", "DPA10103-DPB10201",
+            "DPA10201-DPB10101", "DPA10201-DPB10501",
+        ],
+        "tools": [
+            "predict_peptide_binding — direct peptide MHC-II binding prediction",
+            "predict_protein_epitopes — scan FASTA protein for CD4+ epitopes",
+            "get_server_info — this tool",
+        ],
+        "thresholds": {
+            "strong_binder": "%Rank_EL <= 2",
+            "weak_binder": "%Rank_EL <= 10",
+        },
+        "typical_peptide_length": "15-mers (MHC-II groove accommodates 13-25 aa)",
+        "notes": [
+            "DTU server has rate limits; split large batches into chunks",
+            "Results typically arrive in 10-60 seconds",
+            "Free for academic/non-commercial use (DTU Health Tech license)",
+            "For therapeutic Ab immunogenicity: use 5-allele DRB1 panel covering >95% population",
+        ],
     }
 
+
 # ==============================================================================
-# Entry Point
+# Helpers
 # ==============================================================================
 
+def _build_result(all_preds: list, rank_threshold: float) -> dict:
+    """Build structured result from parsed predictions."""
+    strong = [p for p in all_preds if p["rank_el"] <= 2.0]
+    weak = [p for p in all_preds if 2.0 < p["rank_el"] <= 10.0]
+    filtered = [p for p in all_preds if p["rank_el"] <= rank_threshold]
+    filtered.sort(key=lambda x: x["rank_el"])
+
+    allele_summary = {}
+    for p in all_preds:
+        al = p["allele"]
+        if al not in allele_summary:
+            allele_summary[al] = {"total": 0, "strong_binders": 0, "weak_binders": 0}
+        allele_summary[al]["total"] += 1
+        if p["rank_el"] <= 2.0:
+            allele_summary[al]["strong_binders"] += 1
+        elif p["rank_el"] <= 10.0:
+            allele_summary[al]["weak_binders"] += 1
+
+    return {
+        "status": "success",
+        "summary": allele_summary,
+        "predictions": filtered,
+        "total_predictions": len(all_preds),
+        "strong_binders": len(strong),
+        "weak_binders": len(weak),
+        "filtered_count": len(filtered),
+        "rank_threshold": rank_threshold,
+    }
+
+
 if __name__ == "__main__":
+    logger.info("Starting NetMHCIIpan-4.3 MCP Server (DTU Web API backend)")
     mcp.run()

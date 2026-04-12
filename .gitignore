@@ -20,4 +20,4 @@ repo/
 jobs/
 output/
 test_output/
-examples/
+examples/.DS_Store
