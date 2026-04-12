@@ -21,3 +21,5 @@ jobs/
 output/
 test_output/
 examples/.DS_Store
+
+.DS_Store
