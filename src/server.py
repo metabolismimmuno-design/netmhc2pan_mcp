@@ -11,6 +11,7 @@ Tools:
 
 from fastmcp import FastMCP
 from typing import Optional
+import os
 import re
 import tempfile
 import time
@@ -41,25 +42,35 @@ def _submit_and_poll(
         "allele": allele,
     }
 
-    if fasta_str:
-        data["inp"] = "0"
-        data["SEQPASTE"] = ""
-        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".fasta", delete=False)
-        tmp.write(fasta_str)
-        tmp.close()
-        files["SEQSUB"] = ("input.fasta", open(tmp.name, "rb"), "text/plain")
-    elif peptides:
-        data["inp"] = "1"
-        data["SEQPASTE"] = ""
-        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".pep", delete=False)
-        tmp.write(peptides)
-        tmp.close()
-        files["PEPSUB"] = ("input.pep", open(tmp.name, "rb"), "text/plain")
+    tmp_paths = []
+    try:
+        if fasta_str:
+            data["inp"] = "0"
+            data["SEQPASTE"] = ""
+            tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".fasta", delete=False)
+            tmp.write(fasta_str)
+            tmp.close()
+            tmp_paths.append(tmp.name)
+            files["SEQSUB"] = ("input.fasta", open(tmp.name, "rb"), "text/plain")
+        elif peptides:
+            data["inp"] = "1"
+            data["SEQPASTE"] = ""
+            tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".pep", delete=False)
+            tmp.write(peptides)
+            tmp.close()
+            tmp_paths.append(tmp.name)
+            files["PEPSUB"] = ("input.pep", open(tmp.name, "rb"), "text/plain")
 
-    resp = requests.post(DTU_WEBFACE, data=data, files=files, allow_redirects=False, timeout=60)
+        resp = requests.post(DTU_WEBFACE, data=data, files=files, allow_redirects=False, timeout=60)
 
-    for f in files.values():
-        f[1].close()
+        for f in files.values():
+            f[1].close()
+    finally:
+        for p in tmp_paths:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
 
     if resp.status_code not in (301, 302):
         return resp.text
@@ -227,12 +238,21 @@ def predict_protein_epitopes(
                For file input, read the file first and pass contents here.
         allele: MHC-II allele(s), comma-separated.
                 Common 5-allele DRB1 panel: "DRB1_0101,DRB1_0301,DRB1_0401,DRB1_0701,DRB1_1501"
+                ⚠️ For therapeutic antibody immunogenicity screening, use the full
+                5-allele panel above — single allele gives incomplete CD4+ coverage.
                 Default: "DRB1_0101"
         rank_threshold: Report peptides with %Rank_EL below this value (default 10.0).
 
     Returns:
         Dict with summary per allele, filtered predictions sorted by rank, and counts.
     """
+    warnings = []
+    if "," not in allele:
+        warnings.append(
+            f"Single allele '{allele}' covers only a fraction of the global population. "
+            "For therapeutic immunogenicity screening, use the 5-allele DRB1 panel: "
+            "DRB1_0101,DRB1_0301,DRB1_0401,DRB1_0701,DRB1_1501"
+        )
     try:
         html = _submit_and_poll(fasta_str=fasta, allele=allele)
     except requests.RequestException as e:
@@ -249,7 +269,10 @@ def predict_protein_epitopes(
             "raw_preview": html[:500] if html else "",
         }
 
-    return _build_result(all_preds, rank_threshold)
+    result = _build_result(all_preds, rank_threshold)
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 @mcp.tool()
